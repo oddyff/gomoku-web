@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>五子棋 - 线上对战</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #f5e4c8;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            font-family: "Microsoft YaHei", sans-serif;
+            overflow: hidden;
+            touch-action: none; /* 禁止浏览器默认触摸行为 */
+        }
+
+        #game-container {
+            position: relative;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.2);
+            border-radius: 4px;
+            background-color: #eecbad;
+        }
+
+        canvas {
+            display: block;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+
+        /* 状态栏 */
+        .status-bar {
+            width: 100%;
+            padding: 15px 0;
+            text-align: center;
+            background: #f5e4c8;
+            color: #444;
+        }
+        .status-main {
+            font-size: 1.2rem;
+            font-weight: bold;
+            margin-bottom: 5px;
+        }
+        .status-sub {
+            font-size: 0.9rem;
+            color: #666;
+        }
+
+        /* 游戏结束覆盖层 */
+        #overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(12, 12, 12, 0.6);
+            display: none; /* 默认隐藏 */
+            align-items: center;
+            justify-content: center;
+            border-radius: 4px;
+            opacity: 0;
+            transition: opacity 0.3s ease;
+        }
+
+        #overlay.active {
+            display: flex;
+            opacity: 1;
+        }
+
+        .modal {
+            background: #fff8eb;
+            padding: 30px 50px;
+            border-radius: 16px;
+            border: 2px solid #78552d;
+            text-align: center;
+            box-shadow: 0 10px 25px rgba(0,0,0,0.3);
+            max-width: 80%;
+        }
+
+        .modal h2 {
+            margin: 0 0 10px 0;
+            color: #333;
+            font-size: 1.8rem;
+        }
+
+        .modal p {
+            margin: 10px 0 25px 0;
+            color: #555;
+            font-size: 1.1rem;
+        }
+
+        .restart-btn {
+            background: #78552d;
+            color: white;
+            border: none;
+            padding: 12px 30px;
+            font-size: 1rem;
+            border-radius: 25px;
+            cursor: pointer;
+            transition: all 0.2s;
+            outline: none;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.2);
+        }
+
+        .restart-btn:hover {
+            background: #966e3f;
+            transform: translateY(-2px);
+        }
+
+        .restart-btn:active {
+            transform: translateY(0);
+        }
+
+    </style>
+</head>
+<body>
+
+    <div id="game-container">
+        <canvas id="board"></canvas>
+        <div id="overlay">
+            <div class="modal">
+                <h2 id="end-title">游戏结束</h2>
+                <p id="end-subtitle">黑方获胜！</p>
+                <button class="restart-btn" onclick="game.reset()">重新开始</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="status-bar">
+        <div class="status-main" id="status-text">黑方 (玩家) 落子</div>
+        <div class="status-sub">点击棋盘交叉点下棋</div>
+    </div>
+
+<script>
+/**
+ * 五子棋游戏逻辑核心
+ */
+class GomokuGame {
+    constructor(canvasId) {
+        this.canvas = document.getElementById(canvasId);
+        this.ctx = this.canvas.getContext('2d');
+        this.overlay = document.getElementById('overlay');
+        this.statusText = document.getElementById('status-text');
+        
+        // 游戏配置
+        this.size = 15;
+        this.empty = 0;
+        this.black = 1;
+        this.white = 2;
+        
+        // 预初始化关键数据结构，防止 resize 调用 draw 时报错
+        this.board = Array(this.size).fill().map(() => Array(this.size).fill(0));
+        this.animations = []; 
+        this.history = [];
+
+        // 适配屏幕
+        this.resize();
+        window.addEventListener('resize', () => this.resize());
+
+        // 输入事件
+        this.canvas.addEventListener('click', (e) => this.handleClick(e));
+        // 移动端触摸支持
+        this.canvas.addEventListener('touchstart', (e) => {
+            e.preventDefault(); // 防止滚动
+            const touch = e.touches[0];
+            const rect = this.canvas.getBoundingClientRect();
+            // 构造一个伪造的 click 事件参数
+            this.handleClick({
+                clientX: touch.clientX,
+                clientY: touch.clientY
+            });
+        }, { passive: false });
+
+        this.reset();
+        this.loop();
+    }
+
+    resize() {
+        // 计算最佳尺寸：取屏幕宽高的较小值，留出边距
+        const maxSize = Math.min(window.innerWidth, window.innerHeight - 150);
+        this.pixelSize = Math.floor(maxSize * 0.95);
+        
+        // 确保是偶数以便绘图清晰
+        if(this.pixelSize % 2 !== 0) this.pixelSize--;
+
+        this.canvas.width = this.pixelSize;
+        this.canvas.height = this.pixelSize;
+        
+        // 计算网格参数
+        this.margin = this.pixelSize * 0.08; // 边距
+        this.boardWidth = this.pixelSize - 2 * this.margin;
+        this.cellSize = this.boardWidth / (this.size - 1);
+        
+        this.draw(); // 重绘
+    }
+
+    reset() {
+        // 初始化棋盘数据 (0:空, 1:黑, 2:白)
+        this.board = Array(this.size).fill().map(() => Array(this.size).fill(0));
+        this.currentPlayer = this.black;
+        this.gameOver = false;
+        this.winner = 0;
+        this.animations = []; // 正在进行的动画
+        this.history = []; // 历史记录
+        this.aiThinking = false;
+        
+        // 隐藏遮罩
+        this.overlay.classList.remove('active');
+        this.updateStatus();
+        this.draw();
+    }
+
+    updateStatus() {
+        if (this.gameOver) return;
+        if (this.currentPlayer === this.black) {
+            this.statusText.innerText = "黑方 (玩家) 落子";
+        } else {
+            this.statusText.innerText = "白方 (AI) 思考中...";
+        }
+    }
+
+    // 坐标转换：屏幕像素 -> 网格坐标
+    getGridFromPos(clientX, clientY) {
+        const rect = this.canvas.getBoundingClientRect();
+        const x = clientX - rect.left;
+        const y = clientY - rect.top;
+
+        // 简单的范围判定
+        if (x < this.margin - this.cellSize/2 || x > this.canvas.width - this.margin + this.cellSize/2) return null;
+        if (y < this.margin - this.cellSize/2 || y > this.canvas.height - this.margin + this.cellSize/2) return null;
+
+        const col = Math.round((x - this.margin) / this.cellSize);
+        const row = Math.round((y - this.margin) / this.cellSize);
+
+        if (row >= 0 && row < this.size && col >= 0 && col < this.size) {
+            return { row, col };
+        }
+        return null;
+    }
+
+    handleClick(e) {
+        if (this.gameOver || this.currentPlayer !== this.black || this.aiThinking) return;
+
+        const pos = this.getGridFromPos(e.clientX, e.clientY);
+        if (pos && this.board[pos.row][pos.col] === this.empty) {
+            this.makeMove(pos.row, pos.col, this.black);
+            
+            // 触发AI
+            if (!this.gameOver) {
+                this.aiThinking = true;
+                this.updateStatus();
+                // 延迟一点让UI渲染黑棋
+                setTimeout(() => this.aiMove(), 500); 
+            }
+        }
+    }
+
+    makeMove(row, col, player) {
+        this.board[row][col] = player;
+        this.history.push({row, col, player});
+        
+        // 添加落子动画
+        this.animations.push({
+            row, col, player,
+            startTime: performance.now(),
+            duration: 380
+        });
+
+        // 检查胜利
+        if (this.checkWin(row, col, player)) {
+            this.gameOver = true;
+            this.winner = player;
+            this.showGameOver();
+        } else if (this.isBoardFull()) {
+            this.gameOver = true;
+            this.winner = 0;
+            this.showGameOver();
+        } else {
+            // 切换玩家
+            this.currentPlayer = player === this.black ? this.white : this.black;
+            this.updateStatus();
+        }
+    }
+
+    // 简单的AI实现 (启发式评分)
+    aiMove() {
+        const best = this.getBestMove();
+        this.makeMove(best.row, best.col, this.white);
+        this.aiThinking = false;
+    }
+
+    getBestMove() {
+        // 如果是开局第一手白棋，下天元附近
+        if (this.history.length === 1) {
+            const center = Math.floor(this.size / 2);
+            // 稍微随机一点，不一定非要在正中间，更有趣
+            const moves = [
+                {r: center, c: center},
+                {r: center+1, c: center+1},
+                {r: center-1, c: center-1}
+            ];
+            for(let m of moves) {
+                if(this.board[m.r][m.c] === 0) return {row: m.r, col: m.c};
+            }
+        }
+
+        let maxScore = -Infinity;
+        let bestMoves = [];
+
+        // 遍历所有空位进行评分
+        for (let r = 0; r < this.size; r++) {
+            for (let c = 0; c < this.size; c++) {
+                if (this.board[r][c] === 0) {
+                    // 只有当周围有棋子时才值得评估（剪枝优化）
+                    if(!this.hasNeighbor(r, c)) continue;
+
+                    // 评估分：攻击分 + 防守分
+                    // 进攻：AI (White) 下这步能连多少
+                    const attackScore = this.evaluatePoint(r, c, this.white);
+                    // 防守：玩家 (Black) 下这步能连多少
+                    const defenseScore = this.evaluatePoint(r, c, this.black);
+
+                    // 综合评分，防守权重通常略高于进攻，或者动态调整
+                    // 这里采用简单的加权：如果防守分极高(玩家要赢了)，优先防守
+                    let score = attackScore + defenseScore;
+                    
+                    // 提高决定性棋子的权重
+                    if (attackScore >= 10000) score += 100000; // 必胜
+                    if (defenseScore >= 10000) score += 50000; // 必防
+
+                    if (score > maxScore) {
+                        maxScore = score;
+                        bestMoves = [{row: r, col: c}];
+                    } else if (score === maxScore) {
+                        bestMoves.push({row: r, col: c});
+                    }
+                }
+            }
+        }
+        
+        // 如果没有找到好的（比如全空盘），下中间
+        if (bestMoves.length === 0) return {row: 7, col: 7};
+        
+        // 从最高分位置中随机选一个，避免AI太死板
+        const choice = bestMoves[Math.floor(Math.random() * bestMoves.length)];
+        return choice;
+    }
+
+    hasNeighbor(r, c) {
+        const range = 2;
+        for(let i=r-range; i<=r+range; i++) {
+            for(let j=c-range; j<=c+range; j++) {
+                if(i>=0 && i<this.size && j>=0 && j<this.size) {
+                    if(this.board[i][j] !== 0) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // 评估某一点对某玩家的分数
+    evaluatePoint(row, col, player) {
+        let score = 0;
+        // 4个方向：横、竖、左斜、右斜
+        const dirs = [[1,0], [0,1], [1,1], [1,-1]];
+        
+        for (let dir of dirs) {
+            score += this.evaluateLine(row, col, dir[0], dir[1], player);
+        }
+        return score;
+    }
+
+    evaluateLine(row, col, dr, dc, player) {
+        let count = 1; // 当前点算1个
+        let openEnds = 0;
+        
+        // 正向检查
+        let r = row + dr;
+        let c = col + dc;
+        while(r>=0 && r<this.size && c>=0 && c<this.size && this.board[r][c] === player) {
+            count++;
+            r += dr;
+            c += dc;
+        }
+        if(r>=0 && r<this.size && c>=0 && c<this.size && this.board[r][c] === 0) openEnds++;
+
+        // 反向检查
+        r = row - dr;
+        c = col - dc;
+        while(r>=0 && r<this.size && c>=0 && c<this.size && this.board[r][c] === player) {
+            count++;
+            r -= dr;
+            c -= dc;
+        }
+        if(r>=0 && r<this.size && c>=0 && c<this.size && this.board[r][c] === 0) openEnds++;
+
+        // 评分规则
+        if (count >= 5) return 100000; // 连5
+        if (count === 4) {
+            if (openEnds === 2) return 10000; // 活4
+            if (openEnds === 1) return 1000;  // 冲4
+        }
+        if (count === 3) {
+            if (openEnds === 2) return 1000;  // 活3
+            if (openEnds === 1) return 100;   // 眠3
+        }
+        if (count === 2) {
+            if (openEnds === 2) return 100;
+            if (openEnds === 1) return 10;
+        }
+        return 1;
+    }
+
+    checkWin(row, col, player) {
+        const dirs = [[1,0], [0,1], [1,1], [1,-1]];
+        for (let dir of dirs) {
+            let count = 1;
+            // 正向
+            let r = row + dir[0];
+            let c = col + dir[1];
+            while(r>=0 && r<this.size && c>=0 && c<this.size && this.board[r][c] === player) {
+                count++;
+                r += dir[0];
+                c += dir[1];
+            }
+            // 反向
+            r = row - dir[0];
+            c = col - dir[1];
+            while(r>=0 && r<this.size && c>=0 && c<this.size && this.board[r][c] === player) {
+                count++;
+                r -= dir[0];
+                c -= dir[1];
+            }
+            if (count >= 5) return true;
+        }
+        return false;
+    }
+
+    isBoardFull() {
+        for(let r=0; r<this.size; r++)
+            for(let c=0; c<this.size; c++)
+                if(this.board[r][c] === 0) return false;
+        return true;
+    }
+
+    showGameOver() {
+        const title = document.getElementById('end-title');
+        const sub = document.getElementById('end-subtitle');
+        
+        if (this.winner === 1) {
+            title.innerText = "游戏结束";
+            sub.innerText = "恭喜，黑方获胜！";
+        } else if (this.winner === 2) {
+            title.innerText = "游戏结束";
+            sub.innerText = "遗憾，白方获胜！";
+        } else {
+            title.innerText = "游戏结束";
+            sub.innerText = "双方平局！";
+        }
+        this.overlay.classList.add('active');
+        this.statusText.innerText = "游戏结束";
+    }
+
+    // 渲染循环
+    loop() {
+        this.draw();
+        requestAnimationFrame(() => this.loop());
+    }
+
+    draw() {
+        // 安全检查：如果数据尚未初始化，跳过绘制
+        if (!this.board) return;
+
+        // 清空画布
+        this.ctx.fillStyle = "#eecbad"; // 木纹色
+        this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+
+        // 画网格
+        this.ctx.beginPath();
+        this.ctx.strokeStyle = "#3c2400"; // 线条色
+        this.ctx.lineWidth = 1.5;
+        for (let i = 0; i < this.size; i++) {
+            const pos = this.margin + i * this.cellSize;
+            // 横线
+            this.ctx.moveTo(this.margin, pos);
+            this.ctx.lineTo(this.canvas.width - this.margin, pos);
+            // 竖线
+            this.ctx.moveTo(pos, this.margin);
+            this.ctx.lineTo(pos, this.canvas.height - this.margin);
+        }
+        this.ctx.stroke();
+
+        // 画天元和星位
+        const stars = [3, 7, 11];
+        this.ctx.fillStyle = "#3c2400";
+        for (let r of stars) {
+            for (let c of stars) {
+                const cx = this.margin + c * this.cellSize;
+                const cy = this.margin + r * this.cellSize;
+                this.ctx.beginPath();
+                this.ctx.arc(cx, cy, 3, 0, Math.PI * 2);
+                this.ctx.fill();
+            }
+        }
+
+        const now = performance.now();
+        const activeAnims = [];
+
+        // 画棋子
+        // 为了处理动画遮挡，先画静止的，再画动画的
+        // 这里简化处理，直接画所有已落子的，动画的会覆盖在上面
+        for (let r = 0; r < this.size; r++) {
+            for (let c = 0; c < this.size; c++) {
+                if (this.board[r][c] !== 0) {
+                    // 检查是否在动画中
+                    const anim = this.animations.find(a => a.row === r && a.col === c);
+                    if (anim) {
+                        const elapsed = now - anim.startTime;
+                        if (elapsed < anim.duration) {
+                            activeAnims.push(anim);
+                            continue; // 稍后画
+                        }
+                    }
+                    // 画静止棋子
+                    const cx = this.margin + c * this.cellSize;
+                    const cy = this.margin + r * this.cellSize;
+                    this.drawPiece(cx, cy, this.board[r][c]);
+                }
+            }
+        }
+
+        // 画动画中的棋子
+        for (let anim of activeAnims) {
+            const progress = (now - anim.startTime) / anim.duration;
+            const scale = this.easeOutBounce(progress);
+            const cx = this.margin + anim.col * this.cellSize;
+            const cy = this.margin + anim.row * this.cellSize;
+            
+            // 动画效果：带缩放和阴影
+            this.ctx.save();
+            this.ctx.translate(cx, cy);
+            this.ctx.scale(0.5 + 0.5 * scale, 0.5 + 0.5 * scale); // 从0.5倍大弹跳到1倍
+            this.ctx.translate(-cx, -cy);
+            this.drawPiece(cx, cy, anim.player, true);
+            this.ctx.restore();
+        }
+        
+        // 清理过期的动画
+        this.animations = activeAnims;
+
+        // 标记最后一步 (红色高亮)
+        if (this.history.length > 0) {
+            const last = this.history[this.history.length - 1];
+            const cx = this.margin + last.col * this.cellSize;
+            const cy = this.margin + last.row * this.cellSize;
+            
+            this.ctx.fillStyle = "#d00";
+            this.ctx.beginPath();
+            this.ctx.arc(cx, cy, 2.5, 0, Math.PI*2);
+            this.ctx.fill();
+        }
+    }
+
+    drawPiece(x, y, player, shadow=false) {
+        const r = this.cellSize * 0.42;
+        
+        this.ctx.beginPath();
+        this.ctx.arc(x, y, r, 0, Math.PI * 2);
+
+        // 棋子立体感渐变
+        const grad = this.ctx.createRadialGradient(
+            x - r/3, y - r/3, r/5,
+            x, y, r
+        );
+
+        if (player === 1) { // 黑
+            grad.addColorStop(0, "#555");
+            grad.addColorStop(1, "#000");
+        } else { // 白
+            grad.addColorStop(0, "#fff");
+            grad.addColorStop(1, "#ddd");
+        }
+
+        this.ctx.fillStyle = grad;
+        
+        if (shadow) {
+            this.ctx.shadowColor = "rgba(0,0,0,0.5)";
+            this.ctx.shadowBlur = 10;
+            this.ctx.shadowOffsetY = 4;
+        } else {
+            this.ctx.shadowColor = "rgba(0,0,0,0.3)";
+            this.ctx.shadowBlur = 4;
+            this.ctx.shadowOffsetY = 2;
+        }
+
+        this.ctx.fill();
+        
+        // 重置阴影，避免影响网格
+        this.ctx.shadowColor = "transparent"; 
+    }
+
+    easeOutBounce(t) {
+        // 弹跳缓动函数，模拟棋子落下
+        const n1 = 7.5625;
+        const d1 = 2.75;
+        if (t < 1 / d1) return n1 * t * t;
+        else if (t < 2 / d1) return n1 * (t -= 1.5 / d1) * t + 0.75;
+        else if (t < 2.5 / d1) return n1 * (t -= 2.25 / d1) * t + 0.9375;
+        else return n1 * (t -= 2.625 / d1) * t + 0.984375;
+    }
+}
+
+// 启动游戏
+const game = new GomokuGame('board');
+</script>
+</body>
+</html>
